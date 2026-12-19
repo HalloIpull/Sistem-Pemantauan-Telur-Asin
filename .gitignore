@@ -1,0 +1,17 @@
+# Folder hasil build / kompilasi STM32CubeIDE
+Debug/
+Release/
+*.elf
+*.bin
+*.hex
+*.map
+*.list
+*.o
+*.d
+*.su
+*.cyclo
+
+# Pengaturan lokal workspace IDE (tidak perlu di-share)
+.settings/
+.metadata/
+*.mxproject
