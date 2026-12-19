@@ -12,7 +12,7 @@ Sistemnya pakai arsitektur **Master–Slave** lewat bus **RS485**, terus diterus
   Baca sensor larutan: **TDS** (pakai low-pass filter + kompensasi suhu), **DS18B20** (suhu air), dan **Water Level** (pakai *power-gating* PA4 biar agak awet dari korosi).
 * **Slave 2 (`Slave 2/`)** — Arduino Nano (ID `0x02`)
   Baca suhu & kelembapan ruang pakai **DHT22** dan nyalain/matiin **lampu 5 VDC** lewat MOSFET.
-* **Gateway (`ESP32/`)** — ESP32 DevKit V1
+* **Gateway (`Slave 3/`)** — ESP32 DevKit V1
   Jembatan ke Wi-Fi dan **MQTT EMQX Cloud** (TLS port 8883). Pakai 2 task FreeRTOS (SPI Slave DMA + MQTT), sinkronisasi jam NTP, plus *watchdog* biar nggak gampang *hang*.
 
 Catu daya utama dari adaptor **9 VDC / 2 A** yang dibagi berantai (*daisy-chain*), diturunin ke 5 V pakai **LM2596** (di Master & Slave 1) dan **LM7805** (di Slave 2). Untuk tampilan webnya, data dari EMQX disimpan otomatis ke **Supabase** tiap 3 jam (8 sesi/hari).
@@ -37,5 +37,5 @@ Pemantauan-telur-asin/
 ├── Master_STM32/  # Project STM32CubeIDE (STM32F103C8T6)
 ├── Slave 1/       # Project STM32CubeIDE (STM32G431CBU6)
 ├── Slave 2/       # Sketch Arduino Nano
-├── ESP32/         # Sketch ESP32 DevKit V1
+├── Slave 3/       # Sketch ESP32 DevKit V1
 └── .gitignore
