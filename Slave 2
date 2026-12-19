@@ -1,0 +1,183 @@
+#include <DHT.h>
+#include <SoftwareSerial.h>
+
+#define DHTPIN    2
+#define DHTTYPE   DHT22
+#define RS485_RX  3    
+#define RS485_TX  4  
+#define SLAVE_ID  2
+
+// --- PIN LED ---
+#define LED_PIN   5 // Pin untuk LED
+// ---------------
+
+#define DEBUG_RX  1   
+
+DHT dht(DHTPIN, DHTTYPE);
+SoftwareSerial rs485(RS485_RX, RS485_TX);
+
+float kelembaban = NAN;
+float suhuC = NAN;
+float heatIndexC = NAN;
+
+unsigned long lastRead = 0;
+const unsigned long INTERVAL_BACA = 2000; 
+
+const uint8_t PANJANG_PAKET = 8;
+const char PERINTAH[] = "GET_TMP";
+
+uint8_t paket[PANJANG_PAKET];
+uint8_t idx = 0;
+unsigned long lastByte = 0;
+
+const unsigned long JEDA_SEBELUM_BALAS = 5;  
+const unsigned long JEDA_BUANG_GEMA    = 10; 
+bool balasMenunggu = false;
+unsigned long waktuBalas = 0;
+bool buangGema = false;
+unsigned long waktuAkhirGema = 0;
+
+void bacaSensor() {
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+  if (isnan(h) || isnan(t)) {
+    kelembaban = suhuC = heatIndexC = NAN;
+    Serial.println(F("Sensor Lepas"));
+    return;
+  }
+  kelembaban = h;
+  suhuC = t;
+  heatIndexC = dht.computeHeatIndex(t, h, false);
+}
+
+// --- FUNGSI KIRIM DATA DIPERBARUI ---
+void kirimData() {
+  char pesan[100]; // Ukuran buffer diperbesar sedikit agar muat
+  const char* statusLampu = (digitalRead(LED_PIN) == HIGH) ? "NYALA" : "MATI";
+
+  if (isnan(kelembaban)) {
+    snprintf(pesan, sizeof(pesan), "SENSOR LEPAS!!\r\nLampu: %s\r\n", statusLampu);
+  } else {
+    char h[8], t[8], hi[8];
+    dtostrf(kelembaban, 1, 1, h);
+    dtostrf(suhuC, 1, 1, t);
+    dtostrf(heatIndexC, 1, 1, hi);
+    snprintf(pesan, sizeof(pesan), "Suhu Luar -> %s°C\r\nKelembaban -> %s%%\r\nLampu: %s\r\n", t, h, statusLampu);
+  }
+
+  rs485.print(pesan);
+
+  buangGema = true;
+  waktuAkhirGema = millis() + JEDA_BUANG_GEMA;
+  idx = 0;
+}
+// ------------------------------------
+
+void setup() {
+  Serial.begin(9600);
+  rs485.begin(9600);
+  dht.begin();
+
+  // --- INISIALISASI PIN LED ---
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW); // Matikan LED di awal
+  // ----------------------------
+
+  Serial.print(F("Slave "));
+  Serial.print(SLAVE_ID);
+  Serial.println(F(" siap."));
+
+  bacaSensor();
+  lastRead = millis();
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // 1. Update sensor berkala
+  if (now - lastRead >= INTERVAL_BACA) {
+    lastRead = now;
+    bacaSensor();
+  }
+
+  // 2. Kirim balasan jika jadwalnya sudah tiba
+  if (balasMenunggu && (long)(now - waktuBalas) >= 0) {
+    balasMenunggu = false;
+    kirimData();
+    Serial.println(F("Data dikirim ke master"));
+  }
+
+  // 3. Buang gema selama jendela aktif
+  if (buangGema) {
+    while (rs485.available()) rs485.read();
+    if ((long)(now - waktuAkhirGema) >= 0) buangGema = false;
+    return;  
+  }
+
+  // 4. Reset buffer jika ada jeda antar byte (Timeout)
+  if (idx > 0 && now - lastByte > 50) {
+    idx = 0;
+  }
+
+  // 5. Baca paket dari master
+  while (rs485.available()) {
+    uint8_t b = rs485.read();
+
+#if DEBUG_RX
+    Serial.print(b, HEX);
+    Serial.print(' ');
+#endif
+
+    paket[idx++] = b;
+    lastByte = now;
+
+    // --- CEK PERINTAH LED_ON (PANJANG 7 BYTE) ---
+    if (idx == 7 && paket[0] == SLAVE_ID && memcmp(&paket[1], "LED_ON", 6) == 0) {
+#if DEBUG_RX
+      Serial.println();
+#endif
+      Serial.println(F("LED ON"));
+      
+      // Nyalakan LED
+      digitalWrite(LED_PIN, HIGH); 
+
+      // Kirim balasan ke master
+      rs485.print("Slave 2 -> Menyalakan LED\r\n");
+      
+      buangGema = true;
+      waktuAkhirGema = millis() + JEDA_BUANG_GEMA;
+      idx = 0; // Reset buffer
+    }
+    
+    // --- CEK PERINTAH GET_TMP DAN LED_OFF (PANJANG 8 BYTE) ---
+    else if (idx == 8) {
+#if DEBUG_RX
+      Serial.println();
+#endif
+      // Cek apakah itu perintah GET_TMP
+      if (paket[0] == SLAVE_ID && memcmp(&paket[1], PERINTAH, 7) == 0) {
+        balasMenunggu = true; 
+        waktuBalas = now + JEDA_SEBELUM_BALAS;
+      }
+      // Cek apakah itu perintah LED_OFF
+      else if (paket[0] == SLAVE_ID && memcmp(&paket[1], "LED_OFF", 7) == 0) {
+        Serial.println(F("LED OFF"));
+        
+        // Matikan LED
+        digitalWrite(LED_PIN, LOW); 
+        
+        // Kirim balasan ke master
+        rs485.print("Slave 2 -> Mematikan LED\r\n"); 
+        
+        buangGema = true;
+        waktuAkhirGema = millis() + JEDA_BUANG_GEMA;
+      }
+#if DEBUG_RX
+      else {
+        Serial.println(F("Paket tidak cocok (ID/perintah beda)"));
+      }
+#endif
+      idx = 0; // Reset buffer
+    }
+  }
+}
