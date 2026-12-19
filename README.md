@@ -17,7 +17,7 @@ Sistemnya pakai arsitektur **Master–Slave** lewat bus **RS485**, terus diterus
 
 Catu daya utama dari adaptor **9 VDC / 2 A** yang dibagi berantai (*daisy-chain*), diturunin ke 5 V pakai **LM2596** (di Master & Slave 1) dan **LM7805** (di Slave 2). Untuk tampilan webnya, data dari EMQX disimpan otomatis ke **Supabase** tiap 3 jam (8 sesi/hari).
 
-## Catatan Hasil Uji
+## Hasil Uji
 
 Diambil dari dua siklus pengujian lapangan (masing-masing 32 sesi):
 * **Tegangan 5 V:** stabil di semua board, error antara **0,98% – 2,38%** (Master `5,049 V`, Slave 1 `5,119 V`, Slave 2 `5,075 V`).
@@ -25,7 +25,7 @@ Diambil dari dua siklus pengujian lapangan (masing-masing 32 sesi):
 * **Siklus 1 (27–30 Nov 2026, H3–H6):** suhu air rata-rata `31,04 °C`, TDS `978,97 ppm`, suhu ruang `33,78 °C`, kelembapan `69,89 %RH`. Ketinggian air turun dari `44%` ke `7%`. (Di H1–H2 sempat ada data error).
 * **Siklus 2 (4–8 Des 2026, H1–H5):** data error awal sudah beres, terekam penuh sejak hari pertama. Suhu air `31,16 °C`, TDS `982,92 ppm`.
 
-### Kendala yang Ditemuin
+### Kendala 
 * **Sensor Water Level korosi:** meskipun udah dikasih *power-gating*, papan sensor PCB yang dicelup langsung ke air garam tetap kena korosi. Di siklus kedua nilainya langsung drop ke `0%–2%`. Ke depannya mending ganti yang non-kontak (seperti **JSN-SR04T** atau kapasitif **XKC-Y25**).
 * **Sensor TDS mentok:** larutan garam pengasinan terlalu pekat buat modul TDS biasa yang batasnya di kisaran `~1000 ppm`.
 * **DHT22 sempat bolong:** di siklus kedua ada 8 sesi kosong, kemungkinan karena uap garam atau interval pembacaan.
