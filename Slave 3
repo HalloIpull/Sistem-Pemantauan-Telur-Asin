@@ -1,0 +1,712 @@
+/* ESP32 Slave 3 v4 - compatible with STM32 main.c SPI protocol.
+ * Arduino ESP32 core 3.x / classic ESP32 / PubSubClient.
+ * Keeps existing topics, pins, and 64-byte frames. No new wiring.
+ * Local SPI and QoS 0 publish success are NOT end-to-end acknowledgements.
+ */
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <PubSubClient.h>
+#include <strings.h>
+#include <string.h>
+#include <time.h>
+#include <atomic>
+#include "driver/gpio.h"
+#include "esp_attr.h"
+#include "driver/spi_slave.h"
+#include "esp_task_wdt.h"
+#include "esp_system.h"
+
+#define WIFI_SSID  "KOS KEJAWAN 24"
+#define WIFI_PASS  "studenthousing"
+#define GMT_OFFSET_SEC (7 * 3600)
+
+#define MQTT_HOST  "v28c2407.ala.asia-southeast1.emqxsl.com"
+#define MQTT_PORT  8883
+#define MQTT_USER  "Telur-asin"
+#define MQTT_PASS  "TELURASIN12345"
+#define TOPIC_LAMP   "telur/control/heater"
+#define TOPIC_STATUS "telur/slave/status"
+#define TOPIC_LOG    "telur/slave/log"
+#define TOPIC_HEALTH "telur/slave/health"
+
+#define PIN_MOSI 23
+#define PIN_MISO 19
+#define PIN_SCLK 18
+#define PIN_CS 5
+
+#define FRAME_SIZE 64
+#define HEADER     0xAA
+#define HDR_READ   0xAB
+#define HDR_TIME   0xBB
+#define HDR_CMD    0xCC
+
+// ---- Pengaturan pengaman ----
+#define MQTT_DEAD_LIMIT_MS   180000UL                    // MQTT tidak sehat > 3 menit
+#define SPI_DEAD_LIMIT_MS    60000UL                     // tidak ada frame SPI > 60 detik
+#define MIN_FREE_HEAP        25000                       // heap bebas minimum
+#define MIN_MAX_ALLOC        20000                       // blok kosong terbesar minimum
+#define TWDT_TIMEOUT_MS      30000                       // Task Watchdog 30 detik
+#define MQTT_REFRESH_MS      3600000UL                   // refresh MQTT tiap 1 jam
+#define RESTART_INTERVAL_MS  (12UL * 3600UL * 1000UL)    // restart terjadwal 12 jam
+#define HB_INTERVAL_MS       10000UL                     // heartbeat 10 detik
+#define PUB_FAIL_LIMIT       3                           // publish gagal berturut-turut
+#define HEAP_LOG_MS          60000UL                     // log heap tiap 1 menit
+
+#define SENSOR_STALE_MS 30000UL
+#define TELEMETRY_DEAD_MS 120000UL
+#define TELEMETRY_RECOVERY_MAGIC 0x37C2F821UL
+#define HEALTH_INTERVAL_MS 10000UL
+#define PUBLISH_RETRY_MS 1000UL
+#define MQTT_QUEUE_SIZE 32
+#define RTC_MAGIC 0xC0FFEE11UL
+
+// Alasan restart disimpan di RTC memory (tahan restart software)
+RTC_NOINIT_ATTR uint32_t rtcMagic;
+RTC_NOINIT_ATTR char     rtcReason[48];
+RTC_NOINIT_ATTR uint32_t telemetryRecoveryLatch;
+
+char     bootInfo[120];          // teks log untuk dikirim ke MQTT
+volatile bool logPending = true;
+
+DMA_ATTR static uint8_t rxbuf[FRAME_SIZE];
+DMA_ATTR static uint8_t txbuf[FRAME_SIZE];
+uint8_t respbuf[FRAME_SIZE];
+volatile bool pendingResp = false;
+
+static portMUX_TYPE cmdMux = portMUX_INITIALIZER_UNLOCKED;
+static bool lampCmdPending = false, lampCmdValue = false;
+static uint32_t cmdGeneration = 0, responseGeneration = 0;
+
+struct OutMsg { uint8_t id; char data[64]; };   // id: 1, 2, 4, atau 9 (LED)
+QueueHandle_t outQ;
+TaskHandle_t mqttTaskHandle = NULL;
+
+WiFiClientSecure netClient;
+PubSubClient mqtt(netClient);
+
+static std::atomic<uint32_t> lastSpiRx{0}, lastS1{0}, lastS2{0}, lastCycle{0};
+static std::atomic<uint32_t> lastGoodS1{0}, lastGoodS2{0};
+static std::atomic<uint32_t> rxS1{0}, rxS2{0}, rxCycle{0}, spiFrames{0};
+static std::atomic<uint32_t> spiBad{0}, spiErrors{0}, queueDrops{0};
+// Diagnostic only: one reason per rejected transaction, no Serial in SPI task.
+enum BadReason : uint8_t {
+  BAD_TRANSFER_LENGTH, BAD_HEADER, BAD_ID, BAD_PAYLOAD_LENGTH,
+  BAD_PAYLOAD, BAD_EMPTY_PAYLOAD, BAD_COMMAND, BAD_REASON_COUNT
+};
+static const char *const badReasonNames[BAD_REASON_COUNT] = {
+  "Transfer length", "Header", "ID", "Payload length",
+  "Payload character", "Empty payload", "Invalid command"
+};
+struct SpiBadDiag {
+  uint32_t counts[BAD_REASON_COUNT];
+  uint32_t bits;
+  uint8_t header, id, len, reason;
+  bool hasLast;
+};
+static SpiBadDiag badDiag = {};
+static portMUX_TYPE badDiagMux = portMUX_INITIALIZER_UNLOCKED;
+static void recordBad(BadReason reason, size_t bits, const uint8_t *raw);
+static void printBadDiagnostic();
+
+static void recordBad(BadReason reason, size_t bits, const uint8_t *raw) {
+  portENTER_CRITICAL(&badDiagMux);
+  ++badDiag.counts[reason];
+  badDiag.bits = (uint32_t)bits;
+  badDiag.header = bits >= 8 ? raw[0] : 0;
+  badDiag.id = bits >= 16 ? raw[1] : 0;
+  badDiag.len = bits >= 24 ? raw[2] : 0;
+  badDiag.reason = reason;
+  badDiag.hasLast = true;
+  ++spiBad;
+  portEXIT_CRITICAL(&badDiagMux);
+}
+
+static void printBadDiagnostic() {
+  SpiBadDiag snap;
+  portENTER_CRITICAL(&badDiagMux);
+  snap = badDiag;
+  portEXIT_CRITICAL(&badDiagMux);
+  unsigned long total = 0;
+  for (unsigned i=0; i<BAD_REASON_COUNT; ++i) total += snap.counts[i];
+  Serial.printf("\n======= SPI DIAGNOSTIC =======\n"
+                "Valid Frames        : %lu\n"
+                "Bad Frame           : %lu\n"
+                "Bad Transfer Length : %lu\n"
+                "Bad Header          : %lu\n"
+                "Bad ID              : %lu\n"
+                "Bad Payload Length  : %lu\n"
+                "Bad Payload         : %lu\n"
+                "Empty Payload       : %lu\n"
+                "Invalid Command     : %lu\n",
+                (unsigned long)spiFrames.load(), total,
+                (unsigned long)snap.counts[BAD_TRANSFER_LENGTH],
+                (unsigned long)snap.counts[BAD_HEADER],
+                (unsigned long)snap.counts[BAD_ID],
+                (unsigned long)snap.counts[BAD_PAYLOAD_LENGTH],
+                (unsigned long)snap.counts[BAD_PAYLOAD],
+                (unsigned long)snap.counts[BAD_EMPTY_PAYLOAD],
+                (unsigned long)snap.counts[BAD_COMMAND]);
+  if (snap.hasLast) {
+    Serial.printf("Last Bad Reason     : %s\n"
+                  "Last Bad Length     : %lu bits (expected %u)\n"
+                  "Last Bad Raw Bytes  :",
+                  badReasonNames[snap.reason], (unsigned long)snap.bits,
+                  (unsigned)(FRAME_SIZE * 8));
+    if (snap.bits >= 8) Serial.printf(" %02X", (unsigned)snap.header); else Serial.print(" --");
+    if (snap.bits >= 16) Serial.printf(" %02X", (unsigned)snap.id); else Serial.print(" --");
+    if (snap.bits >= 24) Serial.printf(" %02X", (unsigned)snap.len); else Serial.print(" --");
+    Serial.println();
+  } else {
+    Serial.println("Last Bad Frame      : NONE");
+  }
+  Serial.printf("Minimum Heap        : %u bytes\n"
+                "Largest Free Block  : %u bytes\n"
+                "==============================\n",
+                (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+}
+static std::atomic<bool> s1Good{false}, s2Good{false};
+// MQTT task owns the following fields.
+static uint32_t lastPub1=0, lastPub2=0, lastHealth=0, lastRetry=0;
+static uint32_t pub1=0, pub2=0, pubErrors=0;
+static uint8_t dataFail=0, staleMaskPrev=0;
+static bool inFlight=false;
+static OutMsg pendingMsg;
+
+// Hanya dipakai di mqttTask
+unsigned long lastReconnect = 0, lastTimePub = 0, lastWifiTry = 0, lastMqttOk = 0;
+unsigned long lastHb = 0, lastRefresh = 0, lastHeapLog = 0;
+uint8_t pubFail = 0;
+
+// Simpan alasan lalu restart
+static void restartWith(const char *alasan) {
+  strncpy(rtcReason, alasan, sizeof(rtcReason) - 1);
+  rtcReason[sizeof(rtcReason) - 1] = 0;
+  rtcMagic = RTC_MAGIC;
+  Serial.printf("RESTART: %s\n", alasan);
+  Serial.flush();
+  ESP.restart();
+}
+
+static const char *resetName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_SW:        return "SOFTWARE";
+    case ESP_RST_PANIC:     return "PANIC/CRASH";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    default:                return "LAIN";
+  }
+}
+
+// Masukkan ke antrean (buang yang terlama jika penuh) lalu bangunkan mqttTask
+static void queueOut(uint8_t id, const char *payload) {
+  OutMsg m;
+  m.id = id;
+  strncpy(m.data, payload, sizeof(m.data) - 1);
+  m.data[sizeof(m.data) - 1] = 0;
+  if (xQueueSend(outQ, &m, 0) != pdTRUE) {
+    OutMsg dump;
+    if (xQueueReceive(outQ, &dump, 0) == pdTRUE) ++queueDrops;
+    if (xQueueSend(outQ, &m, 0) != pdTRUE) ++queueDrops;
+  }
+  if (mqttTaskHandle) xTaskNotifyGive(mqttTaskHandle);
+}
+
+static void buildTimeResp() {
+  memset(respbuf, 0, FRAME_SIZE);
+  respbuf[0] = HDR_TIME;
+  time_t now = time(nullptr);
+  if (now > 1700000000) {
+    struct tm tm;
+    localtime_r(&now, &tm);
+    respbuf[1] = 1;
+    respbuf[2] = tm.tm_hour;
+    respbuf[3] = tm.tm_min;
+    respbuf[4] = tm.tm_sec;
+    respbuf[5] = tm.tm_mday;
+    respbuf[6] = tm.tm_mon + 1;
+    respbuf[7] = tm.tm_year - 100;
+  } else {
+    respbuf[1] = 0;
+  }
+}
+
+// [0xCC, ada(0/1), nilai(1=ON,0=OFF)] - diambil master lewat "GET_CMD"
+static void buildCmdResp() {
+  memset(respbuf, 0, FRAME_SIZE);
+  respbuf[0] = HDR_CMD;
+  portENTER_CRITICAL(&cmdMux);
+  respbuf[1] = lampCmdPending ? 1 : 0;
+  respbuf[2] = lampCmdValue ? 1 : 0;
+  responseGeneration = cmdGeneration;
+  portEXIT_CRITICAL(&cmdMux);
+}
+
+// ------------------------------------------------------------
+// TASK SPI (tidak didaftarkan ke TWDT: wajar menunggu master lama)
+// ------------------------------------------------------------
+void spiTask(void *pv) {
+  spi_slave_transaction_t t;
+  char payload[FRAME_SIZE];
+
+  while (true) {
+    memset(rxbuf, 0, FRAME_SIZE);
+    if (pendingResp) memcpy(txbuf, respbuf, FRAME_SIZE);
+    else             memset(txbuf, 0, FRAME_SIZE);
+
+    memset(&t, 0, sizeof(t));
+    t.length    = FRAME_SIZE * 8;
+    t.rx_buffer = rxbuf;
+    t.tx_buffer = txbuf;
+
+    // Keep buffers owned by driver until completion; MQTT task supervises inactivity.
+    esp_err_t r = spi_slave_transmit(SPI3_HOST, &t, portMAX_DELAY);
+    if (r != ESP_OK) {
+      ++spiErrors;
+      vTaskDelay(pdMS_TO_TICKS(10) + 1);
+      continue;
+    }
+    if (t.trans_len != FRAME_SIZE * 8) { recordBad(BAD_TRANSFER_LENGTH, t.trans_len, rxbuf); continue; }
+    if (rxbuf[0] == HDR_READ) {
+      lastSpiRx = millis(); ++spiFrames;
+      // Only consume the command after a complete read of its prepared response.
+      if (pendingResp && txbuf[0] == HDR_CMD && txbuf[1] == 1) {
+        portENTER_CRITICAL(&cmdMux);
+        if (cmdGeneration == responseGeneration) lampCmdPending = false;
+        portEXIT_CRITICAL(&cmdMux);
+      }
+      pendingResp = false;
+      continue;
+    }
+    if (rxbuf[0] != HEADER) { recordBad(BAD_HEADER, t.trans_len, rxbuf); continue; }
+    uint8_t id = rxbuf[1], len = rxbuf[2];
+    if (id < 1 || id > 4) {
+      recordBad(BAD_ID, t.trans_len, rxbuf); continue;
+    }
+    if (len == 0 || len > FRAME_SIZE - 3) {
+      recordBad(BAD_PAYLOAD_LENGTH, t.trans_len, rxbuf); continue;
+    }
+    for (uint8_t i = 0; i < len; ++i) {
+      uint8_t c = rxbuf[3+i];
+      if ((c < 32 || c > 126) && c != '\r' && c != '\n' && c != '\t') {
+        len = 0; break;
+      }
+    }
+    if (!len) { recordBad(BAD_PAYLOAD, t.trans_len, rxbuf); continue; }
+
+    memcpy(payload, &rxbuf[3], len);
+    payload[len] = 0;
+
+    int n = strlen(payload);
+    while (n > 0 && (payload[n - 1] == ' ' || payload[n - 1] == '\r' ||
+                     payload[n - 1] == '\n' || payload[n - 1] == '\t')) {
+      payload[--n] = 0;
+    }
+    char *p = payload;
+    while (*p == ' ' || *p == '\r' || *p == '\n' || *p == '\t') p++;
+
+    if (!*p) { recordBad(BAD_EMPTY_PAYLOAD, t.trans_len, rxbuf); continue; }
+    if (id == 3 && strcmp(p, "GET_TIME") != 0 && strcmp(p, "GET_CMD") != 0) {
+      recordBad(BAD_COMMAND, t.trans_len, rxbuf); continue;
+    }
+    lastSpiRx = millis(); ++spiFrames;
+    if (id == 3 && strcmp(p, "GET_TIME") == 0) {
+      buildTimeResp();
+      pendingResp = true;
+      continue;
+    }
+
+    if (id == 3 && strcmp(p, "GET_CMD") == 0) {
+      buildCmdResp();
+      pendingResp = true;
+      continue;
+    }
+
+    if (id == 2 && (strncmp(p, "LED_NYALA", 9) == 0 ||
+                    strncmp(p, "LED_MATI", 8) == 0)) {
+      queueOut(9, p);
+      continue;
+    }
+    // NO RESPON is telemetry, but is not a successful sensor measurement.
+    // Check for a numeric value without changing the original payload format.
+    bool number = false;
+    for (const char *q=p; *q; ++q) if (*q >= '0' && *q <= '9') { number=true; break; }
+    bool good = number && strcmp(p, "NO RESPON") != 0 && strcmp(p, "ERR") != 0;
+    uint32_t now = millis();
+    if (id == 1) {
+      lastS1=now; ++rxS1; s1Good=good; if (good) lastGoodS1=now;
+    } else if (id == 2) {
+      lastS2=now; ++rxS2; s2Good=good; if (good) lastGoodS2=now;
+    } else if (id == 4) { lastCycle=now; ++rxCycle; }
+    if (id == 1 || id == 2 || id == 4) queueOut(id, p);
+  }
+}
+
+// ------------------------------------------------------------
+// MQTT
+// ------------------------------------------------------------
+static void onMqttMessage(char *topic, byte *payload, unsigned int len) {
+  char msg[16] = {0};
+  if (len >= sizeof(msg)) len = sizeof(msg) - 1;
+  memcpy(msg, payload, len);
+  Serial.printf("MQTT <- [%s] %s\n", topic, msg);
+
+  if (strcmp(topic, TOPIC_LAMP) != 0) return;
+  bool value;
+  if      (strcasecmp(msg, "ON")  == 0) value = true;
+  else if (strcasecmp(msg, "OFF") == 0) value = false;
+  else return;
+  portENTER_CRITICAL(&cmdMux);
+  lampCmdValue=value; lampCmdPending=true; ++cmdGeneration;
+  portEXIT_CRITICAL(&cmdMux);
+}
+
+static void connectMqtt() {
+  // WiFi putus -> paksa reconnect tiap 10 detik
+  if (WiFi.status() != WL_CONNECTED) {
+    if (millis() - lastWifiTry > 10000) {
+      lastWifiTry = millis();
+      Serial.println("WiFi putus, reconnect...");
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
+    return;
+  }
+
+  // Coba MQTT tiap 5 detik
+  if (lastReconnect != 0 && millis() - lastReconnect < 5000) return;
+  lastReconnect = millis();
+
+  netClient.stop();   // bersihkan socket TLS lama
+
+  char cid[32];
+  snprintf(cid, sizeof(cid), "esp32_slave3_%08X", (uint32_t)ESP.getEfuseMac());
+  Serial.printf("MQTT connect heap=%u maxblk=%u wifi=%d rssi=%d ip=%s ... ",
+                ESP.getFreeHeap(), ESP.getMaxAllocHeap(), (int)WiFi.status(),
+                WiFi.RSSI(), WiFi.localIP().toString().c_str());
+
+  if (mqtt.connect(cid, MQTT_USER, MQTT_PASS, TOPIC_STATUS, 0, true, "offline")) {
+    Serial.println("OK");
+    if (!mqtt.publish(TOPIC_STATUS, "online", true) || !mqtt.subscribe(TOPIC_LAMP)) {
+      netClient.stop();
+      return;
+    }
+    lastMqttOk = millis();
+    lastRefresh = millis();
+    pubFail = 0;
+  } else {
+    Serial.printf("gagal, rc=%d\n", mqtt.state());
+  }
+}
+
+// Tutup koneksi MQTT/TLS dan paksa sambung ulang segera
+static void resetMqttLink(const char *alasan) {
+  Serial.printf("Reset koneksi MQTT: %s\n", alasan);
+  if (mqtt.connected()) {
+    mqtt.publish(TOPIC_STATUS, "offline", true);
+    mqtt.disconnect();
+  }
+  netClient.stop();
+  pubFail = 0;
+  lastReconnect = 0;
+}
+
+// ------------------------------------------------------------
+// TASK MQTT
+// Tanpa delay(): menunggu notifikasi dari spiTask di akhir tiap putaran
+// ------------------------------------------------------------
+void mqttTask(void *pv) {
+  lastMqttOk = millis();
+  lastRefresh = millis();
+
+  if (esp_task_wdt_add(NULL) != ESP_OK) restartWith("TWDT add gagal");
+
+  while (true) {
+    esp_task_wdt_reset();   // lapor: "saya masih hidup"
+
+    // Restart terjadwal
+    if (millis() > RESTART_INTERVAL_MS) {
+      if (mqtt.connected()) { mqtt.publish(TOPIC_STATUS, "offline", true); mqtt.loop(); }
+      restartWith("terjadwal 12 jam");
+    }
+
+    // Tidak ada frame SPI dari master terlalu lama
+    if ((uint32_t)(millis() - lastSpiRx.load()) > SPI_DEAD_LIMIT_MS) {
+      restartWith("tidak ada frame SPI >60s");
+    }
+
+    // MQTT tidak sehat terlalu lama
+    if (millis() - lastMqttOk > MQTT_DEAD_LIMIT_MS) {
+      restartWith("MQTT tidak sehat >3mnt");
+    }
+
+    uint32_t tick=millis();
+    // If both telemetry streams disappear but SPI control stays alive, try
+    // one reboot per outage. Keep the latch across software resets; re-arm
+    // only after both streams return. NO RESPON is still a telemetry frame.
+    bool fresh1 = rxS1.load() && tick-lastS1.load() < SENSOR_STALE_MS;
+    bool fresh2 = rxS2.load() && tick-lastS2.load() < SENSOR_STALE_MS;
+    if (fresh1 && fresh2) telemetryRecoveryLatch=0;
+    if (tick-lastS1.load() >= TELEMETRY_DEAD_MS &&
+        tick-lastS2.load() >= TELEMETRY_DEAD_MS &&
+        telemetryRecoveryLatch != TELEMETRY_RECOVERY_MAGIC) {
+      telemetryRecoveryLatch=TELEMETRY_RECOVERY_MAGIC;
+      restartWith("dua stream sensor hilang >120s");
+    }
+    // Do not reboot for a missing individual sensor: its fault may be upstream.
+    uint8_t staleMask = ((tick-lastGoodS1.load() >= SENSOR_STALE_MS || !s1Good.load()) ? 1 : 0)
+                      | ((tick-lastGoodS2.load() >= SENSOR_STALE_MS || !s2Good.load()) ? 2 : 0);
+    if (tick < SENSOR_STALE_MS) staleMask = 0; // startup grace period
+    if (staleMask != staleMaskPrev) {
+      Serial.printf("SENSOR STALE mask=%u (1=S1,2=S2)\n", staleMask);
+      staleMaskPrev=staleMask;
+    }
+    if (!mqtt.connected()) {
+      connectMqtt();
+    } else {
+      mqtt.loop();
+
+      // Kirim penyebab restart sekali per boot
+      if (logPending) {
+        if (mqtt.publish(TOPIC_LOG, bootInfo)) logPending = false;
+      }
+
+      // Heap + fragmentasi
+      if (ESP.getFreeHeap() < MIN_FREE_HEAP || ESP.getMaxAllocHeap() < MIN_MAX_ALLOC) {
+        char why[48];
+        snprintf(why, sizeof(why), "heap buruk free=%u max=%u",
+                 (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+        mqtt.publish(TOPIC_STATUS, "offline", true);
+        mqtt.loop();
+        restartWith(why);
+      }
+
+      // Refresh koneksi MQTT/TLS tiap 1 jam
+      if (millis() - lastRefresh >= MQTT_REFRESH_MS) {
+        lastRefresh = millis();
+        resetMqttLink("refresh 1 jam");
+        esp_task_wdt_reset();
+        continue;
+      }
+
+      // Retry same pending message; no deletion on a failed local publish.
+      // Bound batch size to keep mqtt.loop and watchdog responsive.
+      for (uint8_t i=0; i<4; ++i) {
+        if (dataFail && (millis()-lastRetry < PUBLISH_RETRY_MS)) break;
+        if (!inFlight) {
+          if (xQueueReceive(outQ, &pendingMsg, 0) != pdTRUE) break;
+          inFlight=true;
+        }
+        const char *topic = (pendingMsg.id == 1) ? "telur/slave/1"
+                          : (pendingMsg.id == 2) ? "telur/slave/2"
+                          : (pendingMsg.id == 4) ? "telur/slave/siklus"
+                                                : "telur/slave/led";
+        if (mqtt.publish(topic, pendingMsg.data)) {
+          uint32_t now=millis();
+          lastMqttOk=now; dataFail=0; pubFail=0;
+          if (pendingMsg.id==1) { ++pub1; lastPub1=now; }
+          if (pendingMsg.id==2) { ++pub2; lastPub2=now; }
+          // Keep readable serial logging outside the timing-sensitive SPI task.
+          const char *label = pendingMsg.id == 1 ? "Data Slave 1" :
+                              pendingMsg.id == 2 ? "Data Slave 2" :
+                              pendingMsg.id == 4 ? "Data Siklus" : "Respons LED";
+          Serial.printf("\n======= %s =======\n%s\nMQTT  -> OK [%s]\n",
+                        label, pendingMsg.data, topic);
+          inFlight=false;
+        } else {
+          ++pubErrors; ++dataFail; lastRetry=millis();
+          Serial.printf("MQTT DATA GAGAL id=%u try=%u\n",pendingMsg.id,dataFail);
+          if (dataFail >= PUB_FAIL_LIMIT) {
+            resetMqttLink("publish data gagal 3x");
+            dataFail=1; // pending message stays for retry after reconnect
+          }
+          break;
+        }
+        esp_task_wdt_reset();
+      }
+      if (!mqtt.connected()) continue;
+
+      if (millis()-lastHealth >= HEALTH_INTERVAL_MS) {
+        lastHealth=millis();
+        uint32_t now=millis();
+        char health[560];
+        snprintf(health,sizeof(health),
+          "{\"spi_age_ms\":%lu,\"s1_age_ms\":%lu,\"s2_age_ms\":%lu,"
+          "\"s1_good_age_ms\":%lu,\"s2_good_age_ms\":%lu,\"stale\":%u,"
+          "\"rx1\":%lu,\"rx2\":%lu,\"rx4\":%lu,\"pub1\":%lu,\"pub2\":%lu,"
+          "\"pub1_age_ms\":%lu,\"pub2_age_ms\":%lu,\"bad\":%lu,\"spierr\":%lu,"
+          "\"drop\":%lu,\"puberr\":%lu,\"q\":%u,\"pending\":%u,\"heap\":%u,"
+          "\"frames\":%lu,\"cycle_age_ms\":%lu,\"recovery_latched\":%u}",
+          (unsigned long)(now-lastSpiRx.load()), (unsigned long)(now-lastS1.load()),
+          (unsigned long)(now-lastS2.load()), (unsigned long)(now-lastGoodS1.load()),
+          (unsigned long)(now-lastGoodS2.load()), staleMask,
+          (unsigned long)rxS1.load(), (unsigned long)rxS2.load(), (unsigned long)rxCycle.load(),
+          (unsigned long)pub1, (unsigned long)pub2,
+          (unsigned long)(now-lastPub1), (unsigned long)(now-lastPub2),
+          (unsigned long)spiBad.load(), (unsigned long)spiErrors.load(),
+          (unsigned long)queueDrops.load(), (unsigned long)pubErrors,
+          (unsigned)uxQueueMessagesWaiting(outQ), (unsigned)inFlight, (unsigned)ESP.getFreeHeap(),
+          (unsigned long)spiFrames.load(), (unsigned long)(now-lastCycle.load()),
+          (unsigned)(telemetryRecoveryLatch == TELEMETRY_RECOVERY_MAGIC));
+        // Human-readable health report on serial; keep the JSON for MQTT.
+        Serial.printf("\n======= SYSTEM HEALTH =======\n"
+                      "WiFi        : %s (RSSI %d dBm)\n"
+                      "MQTT        : %s\n"
+                      "SPI         : %s (last frame %lu ms)\n"
+                      "Slave 1     : %s (last valid %lu ms, RX=%lu, PUB=%lu)\n"
+                      "Slave 2     : %s (last valid %lu ms, RX=%lu, PUB=%lu)\n"
+                      "Siklus RX   : %lu\n"
+                      "SPI Error   : %lu | Bad frame: %lu\n"
+                      "MQTT Error  : %lu\n"
+                      "Queue       : %u | Drop: %lu | Pending: %u\n"
+                      "Free Heap   : %u bytes\n"
+                      "=============================\n",
+                      WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED",
+                      (int)WiFi.RSSI(), mqtt.connected() ? "CONNECTED" : "DISCONNECTED",
+                      !spiFrames.load() ? "WAITING" :
+                        (uint32_t)(now-lastSpiRx.load()) < SPI_DEAD_LIMIT_MS ? "ACTIVE" : "STALE",
+                      (unsigned long)(now-lastSpiRx.load()),
+                      !rxS1.load() ? "WAITING" : !s1Good.load() || (staleMask & 1) ? "STALE/INVALID" : "OK",
+                      (unsigned long)(now-lastGoodS1.load()), (unsigned long)rxS1.load(), (unsigned long)pub1,
+                      !rxS2.load() ? "WAITING" : !s2Good.load() || (staleMask & 2) ? "STALE/INVALID" : "OK",
+                      (unsigned long)(now-lastGoodS2.load()), (unsigned long)rxS2.load(), (unsigned long)pub2,
+                      (unsigned long)rxCycle.load(), (unsigned long)spiErrors.load(), (unsigned long)spiBad.load(),
+                      (unsigned long)pubErrors, (unsigned)uxQueueMessagesWaiting(outQ),
+                      (unsigned long)queueDrops.load(), (unsigned)inFlight, (unsigned)ESP.getFreeHeap());
+        printBadDiagnostic();
+        if (!mqtt.publish(TOPIC_HEALTH,health)) Serial.println("MQTT HEALTH -> GAGAL");
+      }
+
+      // Heartbeat tiap 10 detik
+      if (millis() - lastHb >= HB_INTERVAL_MS) {
+        lastHb = millis();
+        if (mqtt.publish("telur/slave/hb", "1")) { lastMqttOk = millis(); pubFail = 0; }
+        else                                      { pubFail++; }
+      }
+
+      // Jam ESP32 (NTP) tiap 5 detik
+      if (millis() - lastTimePub >= 5000) {
+        lastTimePub = millis();
+        time_t now = time(nullptr);
+        if (now > 1700000000) {
+          struct tm tm;
+          localtime_r(&now, &tm);
+          char tb[12];
+          snprintf(tb, sizeof(tb), "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
+          mqtt.publish("telur/slave/time", tb);
+        }
+      }
+
+      // Publish gagal berturut-turut -> reset koneksi
+      if (pubFail >= PUB_FAIL_LIMIT) {
+        resetMqttLink("publish gagal berturut-turut");
+      }
+
+      // Log heap tiap 1 menit
+      if (millis() - lastHeapLog >= HEAP_LOG_MS) {
+        lastHeapLog = millis();
+        Serial.printf("[heap] free=%u maxblk=%u uptime=%lus spi_idle=%lums\n",
+                      ESP.getFreeHeap(), ESP.getMaxAllocHeap(), millis() / 1000UL,
+                      (unsigned long)(millis() - lastSpiRx.load()));
+      }
+    }
+
+    // Tunggu event dari spiTask (bukan delay tetap)
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  // ---- Baca penyebab restart ----
+  esp_reset_reason_t rr = esp_reset_reason();
+  if (rr == ESP_RST_POWERON || rr == ESP_RST_BROWNOUT) telemetryRecoveryLatch=0;
+  const char *alasan = "-";
+  if (rtcMagic == RTC_MAGIC && rtcReason[0] != 0) {
+    rtcReason[sizeof(rtcReason) - 1] = 0;
+    alasan = rtcReason;
+  }
+  snprintf(bootInfo, sizeof(bootInfo), "boot reset=%s(%d) alasan=%s",
+           resetName(rr), (int)rr, alasan);
+  Serial.printf("Slave 3 Siap | %s\n", bootInfo);
+  rtcMagic = 0;   // alasan sudah dibaca, hapus agar tidak terbaca lagi
+
+  // ---- Task Watchdog (core 3.x: sudah di-init Arduino, jadi reconfigure) ----
+  esp_task_wdt_config_t wdt_cfg;
+  wdt_cfg.timeout_ms     = TWDT_TIMEOUT_MS;
+  wdt_cfg.idle_core_mask = 0;      // hanya awasi task yang kita daftarkan
+  wdt_cfg.trigger_panic  = true;   // timeout -> panic -> restart otomatis
+  esp_err_t wdtResult = esp_task_wdt_init(&wdt_cfg);
+  if (wdtResult == ESP_ERR_INVALID_STATE) wdtResult = esp_task_wdt_reconfigure(&wdt_cfg);
+  if (wdtResult != ESP_OK) restartWith("TWDT init gagal");
+
+  outQ = xQueueCreate(MQTT_QUEUE_SIZE, sizeof(OutMsg));
+  if (!outQ) restartWith("queue init gagal");
+
+  spi_bus_config_t buscfg = {};
+  buscfg.mosi_io_num     = PIN_MOSI;
+  buscfg.miso_io_num     = PIN_MISO;
+  buscfg.sclk_io_num     = PIN_SCLK;
+  buscfg.quadwp_io_num   = -1;
+  buscfg.quadhd_io_num   = -1;
+  buscfg.max_transfer_sz = FRAME_SIZE;
+
+  spi_slave_interface_config_t slvcfg = {};
+  slvcfg.mode         = 1; 
+  slvcfg.spics_io_num = PIN_CS;
+  slvcfg.queue_size   = 3;
+  slvcfg.flags        = 0;
+
+  gpio_set_pull_mode((gpio_num_t)PIN_MOSI, GPIO_PULLUP_ONLY);
+  gpio_set_pull_mode((gpio_num_t)PIN_SCLK, GPIO_PULLUP_ONLY);
+  gpio_set_pull_mode((gpio_num_t)PIN_CS,   GPIO_PULLUP_ONLY);
+
+  esp_err_t ret = spi_slave_initialize(SPI3_HOST, &buscfg, &slvcfg, SPI_DMA_CH_AUTO);
+  if (ret != ESP_OK) {
+    Serial.printf("SPI slave init gagal: %d\n", ret);
+    restartWith("SPI init gagal");
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);            // matikan power save WiFi
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  configTime(GMT_OFFSET_SEC, 0, "pool.ntp.org", "time.google.com");
+
+  // Compatibility with the original sketch. Replace empty CA with broker root PEM.
+  static const char MQTT_ROOT_CA[] = "";
+  if (MQTT_ROOT_CA[0]) netClient.setCACert(MQTT_ROOT_CA);
+  else { netClient.setInsecure(); Serial.println("WARNING: TLS certificate not verified"); }
+  netClient.setTimeout(5000);       // Stream timeout in ms
+  netClient.setConnectionTimeout(5000); // TCP connection timeout in ms
+  netClient.setHandshakeTimeout(5); // detik: timeout handshake TLS (bawaan 120)
+
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setCallback(onMqttMessage);
+  mqtt.setKeepAlive(30);
+  mqtt.setSocketTimeout(5);
+  if (!mqtt.setBufferSize(640)) restartWith("MQTT buffer gagal");
+
+  lastSpiRx = millis();
+  uint32_t started=millis();
+  lastS1=started; lastS2=started; lastCycle=started;
+  lastGoodS1=started; lastGoodS2=started;
+  lastPub1 = lastPub2 = millis();
+
+  // Stack mqttTask besar (10 KB) karena TLS membutuhkannya
+  if (xTaskCreatePinnedToCore(mqttTask, "mqttTask", 10240, NULL, 3, &mqttTaskHandle, 1) != pdPASS)
+    restartWith("MQTT task gagal");
+  if (xTaskCreatePinnedToCore(spiTask, "spiTask", 6144, NULL, 10, NULL, 1) != pdPASS)
+    restartWith("SPI task gagal");
+
+  Serial.println("ESP32 SPI slave siap");
+}
+
+void loop() {
+  vTaskDelete(NULL);   // semua kerja ada di task RTOS
+}
