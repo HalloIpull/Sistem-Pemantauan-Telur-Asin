@@ -36,7 +36,6 @@ Diambil dari dua siklus pengujian lapangan (masing-masing 32 sesi)[cite: 71]:
 Pemantauan-telur-asin/
 ├── Master_STM32/      # Project STM32CubeIDE (STM32F103C8T6)
 ├── Slave_1_STM32/     # Project STM32CubeIDE (STM32G431CBU6)
-├── Slave_2_Nano/      # Sketch Arduino Nano
-├── Gateway_ESP32/     # Sketch ESP32 DevKit V1
-├── docs/              # Laporan PDF & slide PPT
+├── Slave 2      # Sketch Arduino Nano
+├── ESP32    # Sketch ESP32 DevKit V1
 └── .gitignore
