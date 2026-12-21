@@ -1,41 +1,31 @@
-# SaltingEgg IoT — Monitoring Larutan Pengasinan Telur Bebek
+# Master Node — STM32F103C8T6 (SaltingEgg IoT)
 
-Proyek tugas *Workshop Mikrokontroler Lanjut dan Teknik Antarmuka* di **Politeknik Elektronika Negeri Surabaya (PENS)** (2026). Alat ini dipakai buat memantau kondisi larutan garam selama proses pengasinan telur bebek—mulai dari kepekatan (TDS), suhu larutan, ketinggian air, sampai suhu dan kelembapan ruang—sekalian bisa nyalain/matiin lampu 5V dari jarak jauh.
+Firmware **Master** berbasis **STM32F103C8T6** (72 MHz) dengan arsitektur *cooperative non-blocking* (state machine penuh tanpa `HAL_Delay()` atau *busy-wait* di kode aplikasi). Bertugas mengatur *polling* data sensor dari Slave 1 & Slave 2 lewat **RS485**, mengelola tampilan **LCD 16×2 I2C**, tombol/saklar lokal, timer hari pengasinan di **Flash internal**, serta meneruskan data dan sinkronisasi waktu/perintah ke **ESP32** lewat **SPI DMA**.
 
-## Hardware & Pembagian Tugas
+## Fitur Utama
+* **Cooperative Non-Blocking:** Semua task (`requestSlave`, `spiTask`, `lcdTask`, `flashTask`, `timeTask`, `buttonTask`, `uiTask`, `debugTask`, `healthTask`, `wdgTask`) jalan bergantian di `while(1)` tanpa blocking.
+* **Commissioning Otomatis & Manual:** Cek kesehatan sensor saat *startup* (`COMM_WARMUP` → `GET_CHK` ke Slave 1 & `GET_TMP` ke Slave 2) serta cek ulang manual lewat tekan singkat tombol **SET (`PB3`)**.
+* **RS485 Polling & Kontrol Lampu:** *Polling* bergantian tiap **3 detik** (via `TIM2`) ke Slave 1 (`0x01`) dan Slave 2 (`0x02`) pakai `USART1` DMA `ReceiveToIdle`, plus pengiriman perintah `LED_ON` / `LED_OFF` ke Slave 2 (dari saklar lokal atau web lewat ESP32).
+* **SPI Master ke ESP32 (Frame 64 Byte):** Pakai `SPI1` Mode 1 (`CPOL=0, CPHA=1`), antrean *ring buffer* 16 slot, *retry* otomatis (hingga 3×), serta *recovery* otomatis kalau transfer tersangkut atau ESP32 tidak merespon > 30 detik.
+* **LCD 16×2 Asinkron & UI Lokal:** Inisialisasi dan update LCD PCF8574 (`0x27`) lewat `I2C2` interrupt dengan *auto-recovery*. Menampilkan 2 halaman bergantian tiap 5 detik (Suhu Air/Luar dan Hari/Target/Jam).
+* **Penyimpanan Flash Non-Blocking:** Menyimpan `startDay`, `hari`, dan `target` di halaman terakhir Flash internal (dengan *magic number* `0xA5A55A5A` yang ditulis paling akhir).
+* **Watchdog & Diagnostik:** Menggunakan **IWDG** (reset otomatis jika macet) dan log kesehatan berkala tiap 10 detik lewat `USART2` (`115200 bps`).
 
-Sistemnya pakai arsitektur **Master–Slave** lewat bus **RS485**, terus diteruskan ke **ESP32** pakai **SPI** biar bisa online:
+## Konfigurasi Periferal & Pin
+| Periferal / Pin | Fungsi | Keterangan |
+| :--- | :--- | :--- |
+| **USART1** (`DMA1 Ch5` RX) | Bus RS485 ke Slave 1 & 2 | `9600 bps`, 8N1 |
+| **USART2** | Debug Log Serial | `115200 bps`, 8N1 (IT + ring buffer 1024 byte) |
+| **SPI1** (`DMA1 Ch3` TX) | Komunikasi ke ESP32 Gateway | Master, Mode 1, frame 64 byte, Prescaler 64 |
+| **I2C2** | LCD 16×2 (PCF8574) | `400 kHz`, alamat `0x27` |
+| **TIM2** | Timer *polling* & timeout | Prescaler `7199`, Period `9999` (1 detik/tick) |
+| **PB3 / PB4 / PB5** | Tombol **SET**, **UP**, **DOWN** | Input *pull-up*, debounce 30 ms (*long press* `PB3` ≥ 1,5 dtk masuk mode setup target) |
+| **PB6** | LED indikator target tercapai | Kedip 200 ms saat `hari >= target` |
+| **PC13** | LED onboard (indikator lampu) | Mengikuti status lampu Slave 2 |
+| **btn_Pin** (`EXTI1`) | Saklar SPDT lampu lokal | Trigger *rising/falling* + debounce 30 ms |
 
-* **Master (`Master_STM32/`)** — STM32F103C8T6 (72 MHz)
-  Ngasih perintah polling tiap 3 detik ke Slave, ngatur timer hari pengasinan, nampilin data di LCD 16×2 (I2C), dan baca input 3 tombol + saklar SPDT buat kontrol lampu lokal.
-* **Slave 1 (`Slave 1/`)** — STM32G431CBU6 (170 MHz, ID `0x01`)
-  Baca sensor larutan: **TDS** (pakai low-pass filter + kompensasi suhu), **DS18B20** (suhu air), dan **Water Level** (pakai *power-gating* PA4 biar agak awet dari korosi).
-* **Slave 2 (`Slave 2/`)** — Arduino Nano (ID `0x02`)
-  Baca suhu & kelembapan ruang pakai **DHT22** dan nyalain/matiin **lampu 5 VDC** lewat MOSFET.
-* **Gateway (`Slave 3/`)** — ESP32 DevKit V1
-  Jembatan ke Wi-Fi dan **MQTT EMQX Cloud** (TLS port 8883). Pakai 2 task FreeRTOS (SPI Slave DMA + MQTT), sinkronisasi jam NTP, plus *watchdog* biar nggak gampang *hang*.
-
-Catu daya utama dari adaptor **9 VDC / 2 A** yang dibagi berantai (*daisy-chain*), diturunin ke 5 V pakai **LM2596** (di Master & Slave 1) dan **LM7805** (di Slave 2). Untuk tampilan webnya, data dari EMQX disimpan otomatis ke **Supabase** tiap 3 jam (8 sesi/hari).
-
-## Hasil Uji
-
-Diambil dari dua siklus pengujian lapangan (masing-masing 32 sesi):
-* **Tegangan 5 V:** stabil di semua board, error antara **0,98% – 2,38%** (Master `5,049 V`, Slave 1 `5,119 V`, Slave 2 `5,075 V`).
-* **Koneksi & Web:** pengiriman EMQX → Supabase tembus `462/462` sukses, kontrol lampu dari web ada jeda sekitar 1–2 detik.
-* **Siklus 1 (27–30 Nov 2026, H3–H6):** suhu air rata-rata `31,04 °C`, TDS `978,97 ppm`, suhu ruang `33,78 °C`, kelembapan `69,89 %RH`. Ketinggian air turun dari `44%` ke `7%`. (Di H1–H2 sempat ada data error).
-* **Siklus 2 (4–8 Des 2026, H1–H5):** data error awal sudah beres, terekam penuh sejak hari pertama. Suhu air `31,16 °C`, TDS `982,92 ppm`.
-
-### Kendala 
-* **Sensor Water Level korosi:** meskipun udah dikasih *power-gating*, papan sensor PCB yang dicelup langsung ke air garam tetap kena korosi. Di siklus kedua nilainya langsung drop ke `0%–2%`. Ke depannya mending ganti yang non-kontak (seperti **JSN-SR04T** atau kapasitif **XKC-Y25**).
-* **Sensor TDS mentok:** larutan garam pengasinan terlalu pekat buat modul TDS biasa yang batasnya di kisaran `~1000 ppm`.
-* **DHT22 sempat bolong:** di siklus kedua ada 8 sesi kosong, kemungkinan karena uap garam atau interval pembacaan.
-
-## Isi Folder
-
-```text
-Pemantauan-telur-asin/
-├── Master STM32/  # Project STM32CubeIDE (STM32F103C8T6)
-├── Slave 1/       # Project STM32CubeIDE (STM32G431CBU6)
-├── Slave 2/       # Sketch Arduino Nano
-├── Slave 3/       # Sketch ESP32 DevKit V1
-└── .gitignore
+## Protokol Frame SPI (64 Byte)
+* `0xAA` — Kirim data sensor / status (`HARI`, `TARGET`) ke ESP32
+* `0xAB` — Request baca balasan dari ESP32
+* `0xBB` — Balasan data waktu NTP (`jam`, `menit`, `detik`, `tanggal`)
+* `0xCC` — Balasan perintah kontrol lampu dari web
