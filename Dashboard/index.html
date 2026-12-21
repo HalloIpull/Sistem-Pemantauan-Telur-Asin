@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
+<meta name="theme-color" content="#060a14"/>
+<!-- Versi terpisah: index.html, style.css, app.js, scene3d.js -->
+<title>SaltingEgg IoT - Smart Egg Brining System</title>
+
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet"/>
+<link rel="stylesheet" href="style.css"/>
+<style>html,body{background:#060a14;color:#e2e8f0;color-scheme:dark}</style>
+
+<!-- MQTT client + library grafik -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/paho-mqtt/1.0.1/mqttws31.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+</head>
+<body>
+
+<!-- ================= HEADER ================= -->
+<header class="topbar">
+  <div class="topbar-in">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M12 2.5c-3.9 0-7 6-7 10.5a7 7 0 0 0 14 0C19 8.5 15.9 2.5 12 2.5z"/></svg>
+      </div>
+      <div>
+        <h1>SaltingEgg IoT</h1>
+        <p>Monitoring pengasinan telur asin</p>
+      </div>
+    </div>
+    <div id="mqtt-pill" class="pill wait"><span class="pill-dot"></span><span id="mqtt-pill-text">Menghubungkan...</span></div>
+  </div>
+</header>
+
+<main class="app">
+<div class="slider" id="slider"><div class="track" id="track">
+
+<!-- ================= HALAMAN DASHBOARD ================= -->
+<section class="page is-active" id="page-dashboard">
+  <div class="dash">
+
+    <!-- Kotak pengasinan beranimasi -->
+    <article class="card scene-card">
+      <div class="card-h">
+        <div class="card-t"><span class="dot cyan"></span>Kotak Pengasinan</div>
+        <button class="day-chip mono" id="day-badge" type="button" title="Ketuk untuk mengatur hari">DAY - 1</button>
+      </div>
+
+      <div class="scene" id="scene">
+        <div class="cord"></div>
+        <div class="scene-lamp" aria-hidden="true">
+          <svg viewBox="0 0 120 70">
+            <path class="shade" d="M44 4h32l24 40H20z"/>
+            <ellipse class="bulb-g" cx="60" cy="48" rx="13" ry="10"/>
+          </svg>
+        </div>
+        <div class="cone"></div>
+
+        <div class="tank" id="tank">
+          <div class="drops" id="drops"></div>
+          <div class="hum-chip">
+            <svg viewBox="0 0 24 24"><path d="M12 2.7l5.7 5.7a8 8 0 1 1-11.4 0z"/></svg>
+            <span><b id="tank-hum">—</b> RH dalam</span>
+          </div>
+
+          <!-- Sensor ketinggian air: penggaris + pelampung -->
+          <div class="ruler" id="ruler" aria-hidden="true"></div>
+          <div class="float-rod" aria-hidden="true"></div>
+          <div class="float" id="float" aria-hidden="true"><span></span></div>
+
+          <!-- Sensor TDS: probe celup + layar -->
+          <div class="tds-probe" id="tds-probe" aria-hidden="true">
+            <div class="tds-cable"></div><div class="tds-body"></div>
+            <div class="tds-tip"><i></i><i></i><span class="pulse"></span><span class="pulse d2"></span></div>
+          </div>
+          <div class="tds-chip" id="tds-chip">
+            <span class="mono">TDS</span><b class="mono" id="tank-tds">—</b><small id="tank-tds-unit">ppm</small>
+            <div class="tds-seg" id="tds-seg"><i></i><i></i><i></i><i></i><i></i></div>
+          </div>
+
+          <div class="eggs" id="eggs"></div>
+
+          <div class="water">
+            <div class="wave a"><svg viewBox="0 0 1200 16" preserveAspectRatio="none"><path d="M0 8 Q75 0 150 8 T300 8 T450 8 T600 8 T750 8 T900 8 T1050 8 T1200 8 V16 H0Z"/></svg></div>
+            <div class="wave b"><svg viewBox="0 0 1200 16" preserveAspectRatio="none"><path d="M0 8 Q75 0 150 8 T300 8 T450 8 T600 8 T750 8 T900 8 T1050 8 T1200 8 V16 H0Z"/></svg></div>
+            <div class="milk" id="milk"></div>
+            <div class="water-in"><div id="salt"></div><div id="bubbles"></div></div>
+          </div>
+
+          <div class="lvl-tag" id="lvl-tag"><b id="tank-level">—</b><small id="tank-level-note">menunggu</small></div>
+
+          <div class="thermo" id="thermo" title="Suhu air">
+            <span class="thermo-lbl mono" id="tank-temp">—</span>
+            <div class="thermo-tube"><div class="thermo-fill"></div></div>
+            <div class="thermo-bulb"></div>
+          </div>
+        </div>
+        <div class="floor"></div>
+
+        <!-- Label untuk tampilan 3D -->
+        <div class="hud">
+          <button type="button" class="hud-chip c-lv" id="hud-level-chip" data-focus="level"><span>Air</span><b class="mono" id="hud-level">—</b><small id="hud-level-note"></small></button>
+          <button type="button" class="hud-chip c-tds" data-focus="tds"><span>TDS</span><b class="mono" id="hud-tds">—</b><small id="hud-tds-unit">ppm</small></button>
+          <button type="button" class="hud-chip c-hum" data-focus="hum"><span>RH dalam</span><b class="mono" id="hud-hum">—</b></button>
+          <button type="button" class="hud-chip c-tmp" data-focus="temp"><span>Suhu air</span><b class="mono" id="hud-temp">—</b></button>
+          <div class="hud-hint" id="hud-hint">
+            <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15.5-6.2M21 12a9 9 0 0 1-15.5 6.2M18 2v4h-4M6 22v-4h4"/></svg>
+            <span id="hud-hint-text">Geser untuk memutar</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="scene-stats">
+        <button type="button" class="stat" data-focus="tds"><span>Garam (TDS)</span><b id="st-garam">—</b></button>
+        <button type="button" class="stat" data-focus="temp"><span>Suhu air</span><b id="st-suhu">—</b></button>
+        <button type="button" class="stat" data-focus="level"><span>Ketinggian air</span><b id="st-level">—</b></button>
+        <button type="button" class="stat" data-focus="lamp"><span>Lampu</span><b id="st-lampu">—</b></button>
+      </div>
+    </article>
+
+    <!-- Sensor ketinggian air -->
+    <article class="card">
+      <div class="card-h">
+        <div class="card-t"><span class="dot blue"></span>Ketinggian Air</div>
+        <span class="tag idle" id="lvl-status">Menunggu</span>
+      </div>
+      <div class="lvl-wrap">
+        <div class="lvl-tube" id="lvl-tube">
+          <div class="lvl-fill" id="lvl-fill">
+            <div class="wave a small"><svg viewBox="0 0 1200 16" preserveAspectRatio="none"><path d="M0 8 Q75 0 150 8 T300 8 T450 8 T600 8 T750 8 T900 8 T1050 8 T1200 8 V16 H0Z"/></svg></div>
+          </div>
+          <div class="lvl-tick" style="bottom:75%"></div>
+          <div class="lvl-tick" style="bottom:50%"></div>
+          <div class="lvl-tick" style="bottom:25%"></div>
+          <div class="lvl-low" id="lvl-low-line"><span>batas</span></div>
+        </div>
+        <div class="lvl-info">
+          <div><span class="big" id="lvl-val">—</span><span class="unit" id="lvl-unit"></span></div>
+          <div class="delta" id="lvl-delta">Menunggu data sensor</div>
+          <p class="sub" id="lvl-base">Awal siklus: —</p>
+          <p class="sub mono" id="lvl-key">menunggu data</p>
+        </div>
+      </div>
+    </article>
+
+    <!-- Aktuator lampu -->
+    <article class="card lamp-card" id="lamp-card">
+      <div class="card-h">
+        <div class="card-t"><span class="dot amber"></span>Aktuator Lampu</div>
+        <span class="tag idle" id="lamp-tag">—</span>
+      </div>
+      <div class="lamp-body">
+        <div class="bulb-wrap" aria-hidden="true">
+          <div class="bulb-halo"></div>
+          <svg class="bulb" viewBox="0 0 64 84">
+            <g class="rays">
+              <line x1="32" y1="2" x2="32" y2="-6"/>
+              <line x1="54" y1="10" x2="60" y2="4"/>
+              <line x1="10" y1="10" x2="4" y2="4"/>
+              <line x1="62" y1="30" x2="70" y2="30"/>
+              <line x1="2" y1="30" x2="-6" y2="30"/>
+            </g>
+            <path class="glass" d="M32 8a21 21 0 0 0-12.6 37.8c2.6 2.1 4.6 5.2 4.6 8.2v3h16v-3c0-3 2-6.1 4.6-8.2A21 21 0 0 0 32 8z"/>
+            <path class="fil" d="M26 42l3-7 3 7 3-7 3 7"/>
+            <rect class="cap" x="23" y="58" width="18" height="6" rx="2"/>
+            <rect class="cap" x="24" y="65" width="16" height="6" rx="2"/>
+            <rect class="cap" x="27" y="72" width="10" height="5" rx="2"/>
+          </svg>
+        </div>
+        <div class="lamp-ctl">
+          <p class="big" id="lamp-state">—</p>
+          <p class="sub" id="lamp-note">menunggu data</p>
+          <button class="switch" id="lamp-btn" type="button" role="switch" aria-checked="false" aria-label="Lampu ON/OFF">
+            <span class="sw-txt on">ON</span><span class="sw-txt off">OFF</span><span class="knob"></span>
+          </button>
+        </div>
+      </div>
+    </article>
+
+    <!-- Sensor suhu air -->
+    <article class="card temp-card">
+      <div class="heat" id="heat"><span></span><span></span><span></span></div>
+      <div class="card-h">
+        <div class="card-t"><span class="dot amber"></span>Suhu Air</div>
+        <span class="tag idle" id="temp-tag">Menunggu</span>
+      </div>
+      <div class="row-between">
+        <div><span class="big" id="temp-val">—</span><span class="unit">°C</span></div>
+        <div class="mini-thermo"><div class="mini-thermo-fill" id="mini-thermo-fill"></div></div>
+      </div>
+      <div class="temp-scale">
+        <div class="temp-bar"></div>
+        <div class="temp-marker" id="temp-marker"></div>
+      </div>
+      <div class="scale-lbl mono"><span>10°</span><span>20°</span><span>30°</span><span>40°</span><span>50°</span></div>
+      <p class="sub mono" id="temp-key">menunggu data</p>
+    </article>
+
+    <!-- Kepekatan garam (sensor TDS) -->
+    <article class="card tds-card">
+      <div class="card-h">
+        <div class="card-t"><span class="dot pink"></span>Kepekatan Garam · TDS</div>
+        <span class="tag idle" id="garam-tag">Menunggu</span>
+      </div>
+      <div class="tds-main">
+        <div class="beaker" id="shaker" aria-hidden="true">
+          <div class="beaker-water"><div class="beaker-milk" id="beaker-milk"></div></div>
+          <div class="beaker-probe"><i></i></div>
+        </div>
+        <div class="gauge">
+          <svg viewBox="0 0 120 72" aria-hidden="true">
+            <defs>
+              <linearGradient id="tdsg" x1="0" x2="1" y1="0" y2="0">
+                <stop offset="0" stop-color="#60a5fa"/><stop offset=".5" stop-color="#f9a8d4"/><stop offset="1" stop-color="#f472b6"/>
+              </linearGradient>
+            </defs>
+            <path class="g-bg" d="M10 62 A50 50 0 0 1 110 62"/>
+            <path class="g-fg" id="tds-arc" d="M10 62 A50 50 0 0 1 110 62"/>
+            <g id="tds-needle" class="g-needle"><line x1="60" y1="62" x2="60" y2="22"/><circle cx="60" cy="62" r="5"/></g>
+          </svg>
+          <div class="g-val"><b id="garam-val">—</b><span id="garam-unit">ppm</span></div>
+        </div>
+      </div>
+      <div class="tds-zones mono" id="tds-zones"></div>
+      <p class="sub" id="garam-note">Skala indikator</p>
+      <p class="sub mono" id="garam-key">menunggu data</p>
+    </article>
+
+    <!-- Kelembaban dalam & luar kotak -->
+    <article class="card hum-card span2">
+      <div class="card-h">
+        <div class="card-t"><span class="dot violet"></span>Kelembaban</div>
+        <span class="sub">dalam &amp; luar kotak</span>
+      </div>
+      <div class="hum-grid">
+        <div class="hum-item" id="hum-in-box">
+          <div class="ring">
+            <div class="mist"><i></i><i></i><i></i></div>
+            <div class="rain"><i></i><i></i><i></i><i></i></div>
+            <svg viewBox="0 0 100 100"><circle class="ring-bg" cx="50" cy="50" r="40"/><circle class="ring-fg" id="ring-in" cx="50" cy="50" r="40"/></svg>
+            <div class="ring-c"><b id="hum-in-val">—</b><small>%RH</small></div>
+          </div>
+          <div class="hum-meta">
+            <p class="hum-lbl">Dalam kotak</p>
+            <span class="tag idle" id="hum-in-tag">Menunggu</span>
+            <p class="sub mono" id="hum-in-key">menunggu data</p>
+          </div>
+        </div>
+        <div class="hum-item" id="hum-out-box">
+          <div class="ring">
+            <div class="mist"><i></i><i></i><i></i></div>
+            <div class="rain"><i></i><i></i><i></i><i></i></div>
+            <svg viewBox="0 0 100 100"><circle class="ring-bg" cx="50" cy="50" r="40"/><circle class="ring-fg" id="ring-out" cx="50" cy="50" r="40"/></svg>
+            <div class="ring-c"><b id="hum-out-val">—</b><small>%RH</small></div>
+          </div>
+          <div class="hum-meta">
+            <p class="hum-lbl">Luar kotak</p>
+            <span class="tag idle" id="hum-out-tag">Menunggu</span>
+            <p class="sub">Suhu ruang <b id="room-temp">—</b></p>
+            <p class="sub mono" id="hum-out-key">menunggu data</p>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- Siklus / hari -->
+    <article class="card day-card">
+      <div class="card-h">
+        <div class="card-t"><span class="dot emerald"></span>Siklus Pengasinan</div>
+        <button class="link" id="cycle-text" type="button" title="Ketuk untuk mengatur lama siklus">Lama siklus</button>
+      </div>
+      <div class="day-main">
+        <div class="day-num"><span id="day-num">1</span><small>/ <span id="day-total">7</span> hari</small></div>
+        <div>
+          <p class="eta" id="cycle-eta"></p>
+          <p class="sub">Jam ESP32: <b class="mono" id="live-footer-clock">--.--.--</b></p>
+          <p class="sub">Jam perangkat: <b class="mono" id="live-header-clock">--.--.--</b></p>
+        </div>
+      </div>
+      <div class="pips" id="pips"></div>
+      <div class="bar"><div class="bar-fill emerald" id="cycle-bar"></div></div>
+      <button class="btn small" id="day-set" type="button">Atur hari ke-</button>
+    </article>
+
+    <!-- MQTT -->
+    <article class="card mqtt-card">
+      <div class="card-h">
+        <div class="card-t"><span class="dot cyan"></span>Koneksi MQTT</div>
+        <span class="tag idle" id="mq-tag">—</span>
+      </div>
+      <div class="mq-body">
+        <div class="sig" id="sig" aria-hidden="true">
+          <svg viewBox="0 0 64 64">
+            <circle class="s0" cx="32" cy="44" r="4"/>
+            <path class="s1" d="M22 36a14 14 0 0 1 20 0"/>
+            <path class="s2" d="M15 29a24 24 0 0 1 34 0"/>
+            <path class="s3" d="M8 22a34 34 0 0 1 48 0"/>
+          </svg>
+        </div>
+        <ul class="mq-list">
+          <li><span>Broker</span><b id="mq-broker">—</b></li>
+          <li><span>ESP32</span><b id="mq-esp">—</b></li>
+          <li><span>Pesan masuk</span><b id="mq-count" class="mono">0</b></li>
+          <li><span>Terakhir</span><b id="mq-last">—</b></li>
+        </ul>
+      </div>
+      <p class="sub mono trunc" id="mq-host"></p>
+    </article>
+
+  </div>
+</section>
+
+<!-- ================= HALAMAN GRAFIK & DATA ================= -->
+<section class="page" id="page-grafik">
+  <div class="stack">
+    <article class="card">
+      <div class="card-h">
+        <div class="card-t"><span class="dot amber"></span>Grafik Harian</div>
+        <span class="sub" id="sesi-info">Disimpan setiap 3 jam (8× sehari)</span>
+      </div>
+      <div class="seg" id="chart-tabs" data-noswipe role="tablist"></div>
+      <div class="seg" id="day-tabs" data-noswipe role="tablist"></div>
+      <div class="chart-box">
+        <canvas id="chart"></canvas>
+        <div class="chart-empty" id="chart-empty">Data akan otomatis terupdate setiap jam yang telah ditentukan.</div>
+      </div>
+      <p class="sub">Sesi hari ini:</p>
+      <div class="sesi-row" id="sesi-row"></div>
+    </article>
+
+    <article class="card">
+      <div class="card-h">
+        <div class="card-t"><span class="dot emerald"></span>Data Tersimpan</div>
+        <span class="tag idle" id="hist-count">0 data</span>
+      </div>
+      <div class="actions">
+        <button class="btn primary" id="dl-csv" type="button">
+          <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 19h16"/></svg>Download CSV (Excel)
+        </button>
+        <button class="btn" id="dl-png" type="button">
+          <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 19h16"/></svg>Download Grafik (PNG)
+        </button>
+        <button class="btn danger" id="btn-reset" type="button">
+          <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5"/></svg>Reset Hari &amp; Data
+        </button>
+      </div>
+      <div class="table-wrap" data-noswipe>
+        <table>
+          <thead><tr><th>Waktu</th><th>Hari</th><th>Sesi</th><th>Garam</th><th>Suhu air</th><th>Air</th><th>RH dalam</th><th>RH luar</th><th>Suhu ruang</th><th>Lampu</th></tr></thead>
+          <tbody id="hist-body"></tbody>
+        </table>
+      </div>
+      <p class="sub">Data disimpan di browser perangkat ini dan terus digabung dari hari ke hari sampai ditekan Reset. Data hanya tercatat selama halaman ini terbuka.</p>
+    </article>
+  </div>
+</section>
+
+<!-- ================= HALAMAN PERANGKAT ================= -->
+<section class="page" id="page-perangkat">
+  <div class="stack">
+    <div class="dev-grid" id="dev-list"></div>
+
+    <article class="card">
+      <div class="card-h"><div class="card-t"><span class="dot amber"></span>Topik MQTT</div></div>
+      <ul class="topic-list">
+        <li><code>telur/slave/1</code><span>Data sensor Slave 1 (kotak pengasinan)</span></li>
+        <li><code>telur/slave/2</code><span>Data sensor Slave 2 (luar kotak &amp; lampu)</span></li>
+        <li><code>telur/slave/led</code><span>Umpan balik kondisi lampu (ON / OFF)</span></li>
+        <li><code>telur/slave/status</code><span>Status ESP32: online / offline</span></li>
+        <li><code>telur/slave/time</code><span>Jam ESP32, format HH:MM:SS</span></li>
+        <li><code>telur/slave/siklus</code><span>Hari siklus dari ESP32, format <i>HARI:3 TARGET:7</i></span></li>
+        <li><code>telur/control/heater</code><span>Perintah dari dashboard ke ESP32: <i>ON</i> / <i>OFF</i></span></li>
+      </ul>
+    </article>
+
+    <article class="card">
+      <div class="card-h"><div class="card-t"><span class="dot cyan"></span>Serial Monitor</div></div>
+      <div class="serial mono">
+        <div><span class="c-cyan">Slave 1</span><span id="raw-1">—</span></div>
+        <div><span class="c-emerald">Slave 2</span><span id="raw-2">—</span></div>
+      </div>
+    </article>
+  </div>
+</section>
+
+</div></div>
+</main>
+
+<!-- Navigasi bawah: pilih halaman (HP & desktop) -->
+<nav class="bottomnav" id="bottomnav" aria-label="Halaman">
+  <span class="bn-glider" id="bn-glider"></span>
+  <button class="bn is-active" data-page="dashboard" type="button">
+    <svg viewBox="0 0 24 24"><path d="M3 12l9-8 9 8M5 10v10h14V10"/></svg><span>Dashboard</span>
+  </button>
+  <button class="bn" data-page="grafik" type="button">
+    <svg viewBox="0 0 24 24"><path d="M4 19h16M6 16l4-5 4 3 5-7"/></svg><span>Grafik &amp; Data</span>
+  </button>
+  <button class="bn" data-page="perangkat" type="button">
+    <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg><span>Perangkat</span>
+  </button>
+</nav>
+<div class="slide-dots" id="slide-dots" aria-hidden="true"><i class="is-active"></i><i></i><i></i></div>
+
+<!-- Peringatan hari ke-7 -->
+<div id="day7-overlay" class="overlay" role="alertdialog" aria-modal="true" aria-labelledby="day7-title" aria-hidden="true">
+  <div class="modal amber">
+    <div class="m-icon"><span class="ring-a"></span><span class="ring-a d2"></span>
+      <div class="m-ic shake"><svg viewBox="0 0 24 24"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01"/></svg></div>
+    </div>
+    <p class="m-kicker mono" id="day7-kicker">DAY - 7</p>
+    <h2 id="day7-title">Peringatan Hari ke-7</h2>
+    <p class="m-desc" id="day7-desc">Siklus pengasinan telur sudah mencapai hari ke-7. Segera periksa kondisi telur dan kepekatan larutan garam.</p>
+    <button class="m-btn" id="day7-close" type="button">Close</button>
+  </div>
+</div>
+
+<!-- Peringatan air rendah -->
+<div id="lvl-overlay" class="overlay" role="alertdialog" aria-modal="true" aria-labelledby="lvl-title" aria-hidden="true">
+  <div class="modal rose">
+    <div class="m-icon"><span class="ring-a"></span><span class="ring-a d2"></span>
+      <div class="m-ic drop"><svg viewBox="0 0 24 24"><path d="M12 2.7l5.7 5.7a8 8 0 1 1-11.4 0z"/></svg></div>
+    </div>
+    <p class="m-kicker mono">KETINGGIAN AIR RENDAH</p>
+    <h2 id="lvl-title">Air Hampir Habis</h2>
+    <p class="m-desc">Ketinggian larutan garam sudah rendah. Segera tambahkan air agar telur tetap terendam.</p>
+    <p class="m-now">Saat ini: <b class="mono" id="lvl-now">—</b></p>
+    <button class="m-btn" id="lvl-close" type="button">Close</button>
+  </div>
+</div>
+
+<!-- Konfirmasi reset -->
+<div id="reset-overlay" class="overlay" role="dialog" aria-modal="true" aria-labelledby="reset-title" aria-hidden="true">
+  <div class="modal rose calm">
+    <h2 id="reset-title">Reset hari &amp; semua data?</h2>
+    <p class="m-desc">Hari kembali ke <b>DAY - 1</b> mulai hari ini, dan semua data grafik yang tersimpan akan dihapus. Download CSV dulu jika data masih diperlukan.</p>
+    <p class="m-now">Catatan: jika ESP32 mengirim nomor hari sendiri (topik <i>siklus</i>), hari akan mengikuti ESP32.</p>
+    <div class="m-row">
+      <button class="btn" id="reset-cancel" type="button">Batal</button>
+      <button class="btn danger solid" id="reset-ok" type="button">Ya, reset</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script src="app.js"></script>
+
+<!-- Tampilan 3D kotak pengasinan (Three.js). Jika gagal dimuat, tampilan 2D tetap dipakai. -->
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script type="module" src="scene3d.js"></script>
+</body>
+</html>
